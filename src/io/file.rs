@@ -1,48 +1,86 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-pub fn pwd() -> String {
-    std::env::current_dir()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string()
+static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
 }
 
-pub fn read_file(path: &str) -> String {
-    let file = std::fs::read_to_string(format!("{}{}", pwd(), path))
-                                                    .expect("Error reading file");
-    file
+pub enum Resource {
+    File { file: std::fs::File, len: u64 },
+    Dir(Vec<Entry>),
+    NotFound,
 }
 
-pub fn read_dir(dir_path: &str) -> Vec<String> {
-    let mut list = Vec::<String>::new();
-    for entry in std::fs::read_dir(format!("{}{}", pwd(), dir_path))
-                                                                .expect("Error reading directory") {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        let file_name = path.file_name()
-                                    .unwrap()
-                                    .to_str()
-                                    .unwrap();
-        if dir_path == "/" {
-            list.push(format!("{}{}", dir_path, file_name));
-        } else {
-            list.push(format!("{}/{}", dir_path, file_name));
-        }
+pub fn load(url_path: &str) -> Resource {
+    let Some(real) = resolve(url_path) else {
+        return Resource::NotFound;
+    };
+
+    let Ok(file) = std::fs::File::open(&real) else {
+        return Resource::NotFound;
+    };
+    let Ok(meta) = file.metadata() else {
+        return Resource::NotFound;
+    };
+    if meta.is_dir() {
+        return Resource::Dir(read_entries(&real));
     }
-    list
+    Resource::File { file, len: meta.len() }
 }
 
-pub fn is_file(path: &str) -> bool {
-    let path = format!("{}{}", pwd(), path);
-    let path = Path::new(&path);
-    path.is_file()
+fn read_entries(dir: &Path) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let Ok(list) = std::fs::read_dir(dir) else {
+        return entries;
+    };
+    for entry in list.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        entries.push(Entry {
+            name,
+            is_dir: file_type.is_dir(),
+        });
+    }
+    entries
 }
 
-pub fn is_exists(path: &str) -> bool {
-    let path = format!("{}{}", pwd(), path);
-    let path = Path::new(&path);
-    path.exists()
+pub fn set_root(dir: &str) -> std::io::Result<PathBuf> {
+    let path = std::fs::canonicalize(dir)?;
+    if !path.is_dir() {
+        return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "root is not a directory",
+                    ));
+    }
+    if ROOT.set(Some(path.clone())).is_err() {
+        return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists, 
+                "root already set",
+                ));
+    }
+    Ok(path)
+}
+
+fn root() -> Option<&'static Path> {
+    ROOT.get_or_init(|| std::env::current_dir().ok()?.canonicalize().ok()).as_deref()
+}
+
+fn resolve(path: &str) -> Option<PathBuf> {
+    let root = root()?;
+    let candidate = root.join(path.trim_start_matches("/"));
+    let real = candidate.canonicalize().ok()?;
+    if real.starts_with(root) {
+        Some(real)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -50,21 +88,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_read_file() {
-        let file = read_file( "/src/io/test" );
-        assert_eq!(file, "This file is a test file for io");
-    }
-
-    #[test]
-    fn test_list_dir() {
-        let list = read_dir("/src/io");
-        for item in list {
-            println!("{}", item);
+    fn test_load_file() {
+        match load("/src/io/test") {
+            Resource::File {len, .. } => {
+                assert_eq!(len, b"This file is a test file for io".len() as u64)
+            }
+            _ => panic!("expected a file"),
         }
     }
 
     #[test]
-    fn test_is_file() {
-        assert_eq!(is_file("/src/io/test"), true);
+    fn test_load_dir() {
+        match load("/src/io") {
+            Resource::Dir(entries) => {
+                assert!(!entries.is_empty());
+                assert!(entries.iter().any(|e| e.name == "file.rs"));
+            }
+            _ => panic!("expected a directory"),
+        }
+    }
+
+    #[test]
+    fn test_traversal_is_blocked() {
+        assert!(matches!(load("/../../../../etc/passwd"), Resource::NotFound));
     }
 }
