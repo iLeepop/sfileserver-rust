@@ -1,26 +1,22 @@
-use std::io::{BufRead, SeekFrom};
+use std::io::BufRead;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use async_std::{
-    io::{timeout, ReadExt, WriteExt, prelude::SeekExt}, 
+    io::{timeout, ReadExt, WriteExt},
     net::{Shutdown, TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream}, 
     task::{spawn, spawn_blocking}
 };
 use async_std::stream::StreamExt;
-use crate::{http, io};
 use async_lock::Semaphore;
+
+use super::response::{header, Body, Response, StatusCode, WriteOptions};
+use crate::{http, io};
 
 const MAX_HEAD: usize = 8 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_CONNECTIONS: usize = 512;
 const MAX_REQUESTS_PER_CONN: usize = 100;
-const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-
-enum Body {
-    Bytes(Vec<u8>),
-    File { file: std::fs::File, offset: u64, len: u64 },
-}
 
 enum RangeOutcome {
     Ignore,
@@ -102,84 +98,64 @@ async fn handle_request(stream: &mut AsyncTcpStream, head: &[u8]) -> bool {
         || header_value(head, "content-length")
         .map(|v| v.trim().parse::<u64>().map(|n| n > 0).unwrap_or(false))
         .unwrap_or(false);
-    let keep_alive = wants_keep_alive && !has_body;
+
+    let head_only = method == "HEAD";
 
     if method != "GET" && method != "HEAD" {
-        let body = Body::Bytes(b"405 Method Not Allowed".to_vec());
-        let _ = send_response(
-            stream,
-            "405 Method Not Allowed",
-            "text/plain; charset=utf-8",
-            "Allow: GET, HEAD\r\n",
-            body,
-            method != "HEAD",
-            false,
-        ).await;
+        let response = Response::plain(StatusCode::METHOD_NOT_ALLOWED, "405 Method Not Allowed")
+            .header(header::ALLOW, "GET, HEAD");
+        let opts = WriteOptions {
+            keep_alive: false,
+            head_only,
+        };
+        let _ = response.write_to(stream, opts).await;
         return false;
     }
+
     let Some(url) = decode_path(target) else {
         return false;
     };
 
-    let load_url = url.clone();
-    let resource = spawn_blocking(move || io::load(&load_url)).await;
-    let mut extra = String::new();
+    let keep_alive = wants_keep_alive && !has_body;
+    let response = build_response(&url, head).await;
+    let opts = WriteOptions {
+        keep_alive,
+        head_only,
+    };
+    response.write_to(stream, opts).await.is_ok() && keep_alive
+}
 
-    let (status, ctype, body) = match resource {
-        io::Resource::NotFound => (
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            Body::Bytes(b"404 Not Found".to_vec()),
-        ),
+async fn build_response(url: &str, head: &[u8]) -> Response {
+    let load_url = url.to_string();
+    let resource = spawn_blocking(move || io::load(&load_url)).await;
+
+    match resource {
+        io::Resource::NotFound => Response::plain(StatusCode::NOT_FOUND, "404 Not Found"),
+        io::Resource::Dir(entries) => Response::new(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::text(http::content(url, entries))),
         io::Resource::File { file, len } => {
             let outcome = header_value(head, "range")
                 .map(|v| parse_range(&v, len))
                 .unwrap_or(RangeOutcome::Ignore);
             match outcome {
-                RangeOutcome::Satisfiable(start, end) => {
-                    extra = format!(
-                        "Content-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\n",
-                        start, end, len
-                    );
-                    (
-                        "206 Partial Content",
-                        content_type(&url),
-                        Body::File { file, offset: start, len: end - start + 1 },
-                    )
-                }
-                RangeOutcome::Unsatisfiable => {
-                    extra = format!("Content-Range: bytes */{}\r\n", len);
-                    (
-                        "416 Range Not Satisfiable",
-                        "text/plain; charset=utf-8",
-                        Body::Bytes(b"416 Range Not Satisfiable".to_vec()),
-                    )
-                }
-                RangeOutcome::Ignore => {
-                    extra = String::from("Accept-Ranges: bytes\r\n");
-                    (
-                        "200 OK",
-                        content_type(&url),
-                        Body::File { file, offset: 0, len },
-                    )
-                }
+                RangeOutcome::Satisfiable(start, end) => Response::new(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, content_type(url))
+                    .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, len))
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(Body::file(file, start, end - start + 1)),
+                RangeOutcome::Unsatisfiable => Response::plain(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "416 Range Not Satisfiable",
+                )
+                .header(header::CONTENT_RANGE, format!("bytes */{}", len)),
+                RangeOutcome::Ignore => Response::new(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, content_type(url))
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(Body::file(file, 0, len)),
             }
         }
-        io::Resource::Dir(entries) => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            Body::Bytes(http::content(&url, entries).into_bytes()),
-        ),
-    };
-    let sent = send_response(stream, status, ctype, &extra, body, method == "GET", keep_alive).await;
-    sent.is_ok() && keep_alive
-}
-
-async fn write_body(stream: &mut AsyncTcpStream, buf: &[u8]) -> std::io::Result<()> {
-    for chunk in buf.chunks(64 * 1024) {
-        timeout(WRITE_IDLE_TIMEOUT, stream.write_all(chunk)).await?;
     }
-    Ok(())
 }
 
 async fn close_gracefully(stream: &mut AsyncTcpStream) {
@@ -281,57 +257,6 @@ fn content_type(path: &str) -> &'static str {
         "pdf" => "application/pdf",
         _ => "application/octet-stream",
     }
-}
-
-async fn send_response(
-    stream: &mut AsyncTcpStream,
-    status: &str,
-    ctype: &str,
-    extra: &str,
-    body: Body,
-    send_body: bool,
-    keep_alive: bool,
-) -> std::io::Result<()> {
-    let len = match &body {
-        Body::Bytes(b) => b.len() as u64,
-        Body::File { len, .. } => *len,
-    };
-    let connection = if keep_alive { "keep-alive" } else { "close" };
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\n{extra}Connection: {connection}\r\n\r\n"
-    );
-    write_body(stream, head.as_bytes()).await?;
-    if !send_body {
-        return Ok(());
-    }
-    match body {
-        Body::Bytes(b) => write_body(stream, &b).await,
-        Body::File { file, offset, len } => stream_file(stream, file, offset, len).await,
-    }
-}
-
-async fn stream_file(
-    stream: &mut AsyncTcpStream,
-    file: std::fs::File,
-    offset: u64,
-    len: u64,
-) -> std::io::Result<()> {
-    let mut file = async_std::fs::File::from(file);
-    if offset > 0 {
-        file.seek(SeekFrom::Start(offset)).await?;
-    }
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut remaining = len;
-    while remaining > 0 {
-        let want = remaining.min(buf.len() as u64) as usize;
-        let n = file.read(&mut buf[..want]).await?;
-        if n == 0 {
-            break;
-        }
-        write_body(stream, &buf[..n]).await?;
-        remaining -= n as u64;
-    }
-    Ok(())
 }
 
 fn header_value(head: &[u8], name: &str) -> Option<String> {
