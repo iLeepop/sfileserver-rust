@@ -45,6 +45,10 @@ fn start_with(args: &[&str]) -> Server {
     // 内容已知的文件，便于断言字节区间
     let data: Vec<u8> = (0..100u8).collect();
     std::fs::write(root.join("data.bin"), &data).unwrap();
+    // 媒体预览：内容不必是真实编码，测试只关心响应头和列表标记
+    std::fs::write(root.join("pic.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    std::fs::write(root.join("clip.mp4"), b"\x00\x00\x00\x18ftypmp42").unwrap();
+    std::fs::write(root.join("song.mp3"), b"ID3\x04\x00\x00\x00\x00\x00\x00").unwrap();
 
     let child = Command::new(env!("CARGO_BIN_EXE_sfileserver"))
         .args(args)
@@ -240,6 +244,54 @@ fn spaces_in_file_names_are_encoded_in_actions() {
     let html = String::from_utf8(body).unwrap();
     assert!(html.contains("data-preview=\"/has%20space.txt\""), "{html}");
     assert!(html.contains("download=\"has space.txt\""), "{html}");
+}
+
+#[test]
+fn media_files_offer_preview_with_their_kind() {
+    let s = start();
+    let (_, body) = request(s.port, "GET", "/");
+    let html = String::from_utf8(body).unwrap();
+    assert!(
+        html.contains("data-preview=\"/pic.png\" data-preview-kind=\"image\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("data-preview=\"/clip.mp4\" data-preview-kind=\"video\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("data-preview=\"/song.mp3\" data-preview-kind=\"audio\""),
+        "{html}"
+    );
+    // 媒体仍然可以下载
+    assert!(html.contains("download=\"clip.mp4\""), "{html}");
+    assert!(html.contains("download=\"song.mp3\""), "{html}");
+}
+
+#[test]
+fn media_files_are_served_with_browser_playable_content_types() {
+    let s = start();
+    for (path, expected) in [
+        ("/pic.png", "image/png"),
+        ("/clip.mp4", "video/mp4"),
+        ("/song.mp3", "audio/mpeg"),
+    ] {
+        let (head, _) = request(s.port, "GET", path);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{path}: {head}");
+        assert!(
+            head.contains(&format!("Content-Type: {expected}")),
+            "{path}: {head}"
+        );
+    }
+}
+
+#[test]
+fn video_range_requests_are_satisfiable_for_seeking() {
+    let s = start();
+    let (head, body) = request_with(s.port, "GET", "/clip.mp4", &[("Range", "bytes=4-7")]);
+    assert!(head.starts_with("HTTP/1.1 206 Partial Content"), "{head}");
+    assert!(head.contains("Content-Range: bytes 4-7/12"), "{head}");
+    assert_eq!(body, b"ftyp");
 }
 
 #[test]

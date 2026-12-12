@@ -323,21 +323,40 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn content_type(path: &str) -> &'static str {
-    match std::path::Path::new(path)
+    let ext = std::path::Path::new(path)
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
-    {
+        .to_ascii_lowercase();
+    match ext.as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        "js" => "text/javascript; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
         "json" => "application/json",
         "txt" | "md" => "text/plain; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
+        "apng" => "image/apng",
+        "jpg" | "jpeg" | "jpe" => "image/jpeg",
         "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
         "ico" => "image/x-icon",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "flv" => "video/x-flv",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
         "pdf" => "application/pdf",
         _ => "application/octet-stream",
     }
@@ -393,4 +412,28 @@ fn parse_range(value: &str, total: u64) -> RangeOutcome {
         return RangeOutcome::Unsatisfiable;
     }
     RangeOutcome::Satisfiable(start, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_type_recognises_previewable_media() {
+        for (path, expected) in [
+            ("/photo.png", "image/png"),
+            ("/photo.JPG", "image/jpeg"),
+            ("/photo.webp", "image/webp"),
+            ("/icon.svg", "image/svg+xml"),
+            ("/clip.mp4", "video/mp4"),
+            ("/clip.WEBM", "video/webm"),
+            ("/song.mp3", "audio/mpeg"),
+            ("/song.wav", "audio/wav"),
+            ("/song.m4a", "audio/mp4"),
+        ] {
+            assert_eq!(content_type(path), expected, "{path}");
+        }
+        assert_eq!(content_type("/data.bin"), "application/octet-stream");
+        assert_eq!(content_type("/noextension"), "application/octet-stream");
+    }
 }

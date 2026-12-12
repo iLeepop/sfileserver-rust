@@ -116,8 +116,11 @@ fn entry_row(dir_path: &str, entry: &Entry) -> String {
     row.push_str(&format!(
         "<li class=\"entry\"><a class=\"entry-link\" href=\"{href}\" title=\"{name}\" data-name=\"{name}\" data-size=\"{bytes}\" data-size-label=\"{size}\" data-icon=\"{icon}\""
     ));
-    if kind.previewable() {
-        row.push_str(&format!(" data-preview=\"{href}\""));
+    if let Some(preview) = kind.preview() {
+        row.push_str(&format!(
+            " data-preview=\"{href}\" data-preview-kind=\"{}\"",
+            preview.as_str()
+        ));
     }
     row.push_str(&format!(
         "><svg class=\"icon {color}\" aria-hidden=\"true\"><use href=\"#{icon}\"></use></svg><span class=\"label\">{name}</span></a><span class=\"size\">{size}</span><a class=\"dl\" href=\"{href}\" download=\"{name}\" title=\"下载 {name}\" aria-label=\"下载 {name}\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-download\"></use></svg></a></li>\n"
@@ -196,9 +199,30 @@ enum Kind {
     Text,
     Code,
     Image,
-    Media,
+    Video,
+    Audio,
     Archive,
     Other,
+}
+
+/// How a file can be previewed in the right-hand pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewKind {
+    Text,
+    Image,
+    Video,
+    Audio,
+}
+
+impl PreviewKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            PreviewKind::Text => "text",
+            PreviewKind::Image => "image",
+            PreviewKind::Video => "video",
+            PreviewKind::Audio => "audio",
+        }
+    }
 }
 
 impl Kind {
@@ -232,8 +256,8 @@ impl Kind {
             | "vb" | "vue" | "svelte" | "nix" | "gradle" | "cmake" | "make" => Kind::Code,
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "avif" | "tiff"
             | "tif" => Kind::Image,
-            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "mp4" | "webm" | "mkv" | "mov"
-            | "avi" | "flv" | "m4v" => Kind::Media,
+            "mp4" | "webm" | "mkv" | "mov" | "avi" | "flv" | "m4v" | "ogv" => Kind::Video,
+            "mp3" | "wav" | "flac" | "ogg" | "oga" | "m4a" | "aac" | "opus" => Kind::Audio,
             "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "lz4" => {
                 Kind::Archive
             }
@@ -241,8 +265,14 @@ impl Kind {
         }
     }
 
-    fn previewable(self) -> bool {
-        matches!(self, Kind::Text | Kind::Code)
+    fn preview(self) -> Option<PreviewKind> {
+        match self {
+            Kind::Text | Kind::Code => Some(PreviewKind::Text),
+            Kind::Image => Some(PreviewKind::Image),
+            Kind::Video => Some(PreviewKind::Video),
+            Kind::Audio => Some(PreviewKind::Audio),
+            Kind::Dir | Kind::Archive | Kind::Other => None,
+        }
     }
 
     fn icon(self) -> &'static str {
@@ -251,7 +281,8 @@ impl Kind {
             Kind::Text => "i-text",
             Kind::Code => "i-code",
             Kind::Image => "i-image",
-            Kind::Media => "i-media",
+            Kind::Video => "i-video",
+            Kind::Audio => "i-audio",
             Kind::Archive => "i-archive",
             Kind::Other => "i-file",
         }
@@ -263,7 +294,7 @@ impl Kind {
             Kind::Text => "ico--text",
             Kind::Code => "ico--code",
             Kind::Image => "ico--image",
-            Kind::Media => "ico--media",
+            Kind::Video | Kind::Audio => "ico--media",
             Kind::Archive => "ico--archive",
             Kind::Other => "ico--file",
         }
@@ -337,7 +368,12 @@ const PANE: &str = r##"<main class="main">
 <div class="pane-body">
 <div class="state" id="preview-empty"><svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg><p>选择文件开始预览</p></div>
 <pre class="preview" id="preview-text" tabindex="0" hidden></pre>
-<div class="state" id="preview-other" hidden><svg class="icon" aria-hidden="true"><use id="other-icon" href="#i-file"></use></svg><p>该文件类型不支持预览，请下载后查看。</p></div>
+<div class="media" id="preview-media" hidden>
+<img id="preview-image" alt="" hidden>
+<video id="preview-video" controls playsinline preload="metadata" hidden></video>
+<audio id="preview-audio" controls preload="metadata" hidden></audio>
+</div>
+<div class="state" id="preview-other" hidden><svg class="icon" aria-hidden="true"><use id="other-icon" href="#i-file"></use></svg><p id="preview-other-text">该文件类型不支持预览，请下载后查看。</p></div>
 <div class="pane-note" id="preview-note" hidden></div>
 </div>
 </main>
@@ -429,6 +465,9 @@ a.crumb:hover{color:var(--ink);background:var(--hover)}
 .preview{flex:1 1 auto;min-height:0;margin:0;padding:20px 24px 28px;overflow:auto;background:var(--bg);color:var(--ink);font:13px/1.75 ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}
 .preview.is-loading{color:var(--ink-3);font-family:inherit;font-size:13px}
 .preview.is-error{color:var(--red);font-family:inherit;font-size:13px}
+.media{display:flex;align-items:center;justify-content:center;flex:1 1 auto;min-width:0;min-height:0;overflow:auto;padding:20px 24px;background:var(--bg)}
+.media img,.media video{display:block;flex:none;max-width:100%;max-height:100%;width:auto;height:auto;border-radius:6px;background:var(--panel-2)}
+.media audio{display:block;flex:none;width:100%;max-width:560px}
 .state{display:flex;flex-direction:column;align-items:center;gap:10px;margin:auto;padding:32px;color:var(--ink-3);font-size:13px;text-align:center}
 .state .icon{width:26px;height:26px;stroke-width:1.3}
 .state p{margin:0}
@@ -440,6 +479,7 @@ a.crumb:hover{color:var(--ink);background:var(--hover)}
   .pane-head{height:56px;padding:0 14px}
   .pane-meta{display:none}
   .preview{padding:16px 16px 24px;font-size:12.5px}
+  .media{padding:14px}
   .state{padding:20px}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
@@ -452,7 +492,8 @@ const SPRITE: &str = r##"<svg class="sprite" aria-hidden="true" focusable="false
 <symbol id="i-text" viewBox="0 0 24 24"><path d="M6.5 3.5h6.7l5.3 5.2v11.8h-12z"/><path d="M9 12.5h6M9 16h4"/></symbol>
 <symbol id="i-code" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="m9.5 9.5-3 2.5 3 2.5M14.5 9.5l3 2.5-3 2.5"/></symbol>
 <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="9" cy="10" r="1.4"/><path d="m5.5 17.5 4.5-4.2 3.4 3.1 2.4-2.1 3.7 3.2"/></symbol>
-<symbol id="i-media" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="m10 9.5 5 2.5-5 2.5z"/></symbol>
+<symbol id="i-video" viewBox="0 0 24 24"><rect x="3" y="5.5" width="18" height="13" rx="2"/><path d="M7.5 5.5v13M16.5 5.5v13M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/></symbol>
+<symbol id="i-audio" viewBox="0 0 24 24"><path d="M9 17.5V6.5l9-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="15.5" cy="15.5" r="2.5"/></symbol>
 <symbol id="i-archive" viewBox="0 0 24 24"><path d="M4 8h16v11.5H4z"/><path d="M3 4.5h18V8H3z"/><path d="M10 12h4"/></symbol>
 <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 6 12 6s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"/><circle cx="12" cy="12" r="2.5"/></symbol>
 <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v10"/><path d="m8 10.5 4 4 4-4"/><path d="M5 19h14"/></symbol>
@@ -468,16 +509,28 @@ const WORKSPACE_JS: &str = r##"
   const downloadEl = document.getElementById("preview-download");
   const emptyEl = document.getElementById("preview-empty");
   const textEl = document.getElementById("preview-text");
+  const mediaEl = document.getElementById("preview-media");
+  const imageEl = document.getElementById("preview-image");
+  const videoEl = document.getElementById("preview-video");
+  const audioEl = document.getElementById("preview-audio");
   const otherEl = document.getElementById("preview-other");
   const otherIcon = document.getElementById("other-icon");
+  const otherText = document.getElementById("preview-other-text");
   const noteEl = document.getElementById("preview-note");
   const LIMIT = 256 * 1024;
+  const UNSUPPORTED = "该文件类型不支持预览，请下载后查看。";
   let ticket = 0;
 
   const show = (target) => {
     emptyEl.hidden = target !== emptyEl;
     textEl.hidden = target !== textEl;
+    mediaEl.hidden = target !== mediaEl;
     otherEl.hidden = target !== otherEl;
+  };
+
+  const showOther = (message) => {
+    show(otherEl);
+    otherText.textContent = message;
   };
 
   const setNote = (message) => {
@@ -485,7 +538,25 @@ const WORKSPACE_JS: &str = r##"
     noteEl.hidden = message.length === 0;
   };
 
-  const load = async (url, size, id) => {
+  // Stop playback and drop pending requests, so switching entries never
+  // leaves audio or video running in the background.
+  const resetMedia = () => {
+    imageEl.hidden = true;
+    videoEl.hidden = true;
+    audioEl.hidden = true;
+    imageEl.onerror = null;
+    videoEl.onerror = null;
+    audioEl.onerror = null;
+    imageEl.removeAttribute("src");
+    imageEl.alt = "";
+    for (const el of [videoEl, audioEl]) {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    }
+  };
+
+  const loadText = async (url, size, id) => {
     show(textEl);
     textEl.className = "preview is-loading";
     textEl.textContent = "读取中…";
@@ -529,11 +600,37 @@ const WORKSPACE_JS: &str = r##"
     }
   };
 
+  const loadMedia = (kind, url) => {
+    const element =
+      kind === "image" ? imageEl : kind === "video" ? videoEl : audioEl;
+    const id = ticket;
+    element.onerror = () => {
+      if (id !== ticket || element.hidden) {
+        return;
+      }
+      resetMedia();
+      showOther(
+        kind === "image"
+          ? "无法显示该图片，文件格式可能不受支持；请下载后查看。"
+          : kind === "video"
+            ? "无法播放该视频，文件编码可能不受支持；请下载后查看。"
+            : "无法播放该音频，文件编码可能不受支持；请下载后查看。"
+      );
+    };
+    element.hidden = false;
+    element.src = url;
+    show(mediaEl);
+    if (kind !== "image") {
+      element.load();
+    }
+  };
+
   const select = (link) => {
     const row = link.closest(".entry");
     const name = link.dataset.name || "";
     const icon = link.dataset.icon || "i-file";
     ticket += 1;
+    resetMedia();
 
     document.querySelectorAll(".entry.is-active").forEach((entry) => {
       entry.classList.remove("is-active");
@@ -552,10 +649,16 @@ const WORKSPACE_JS: &str = r##"
     downloadEl.hidden = false;
     setNote("");
 
-    if (typeof link.dataset.preview === "string") {
-      load(link.dataset.preview, Number(link.dataset.size) || 0, ticket);
+    const preview = link.dataset.preview;
+    if (typeof preview === "string") {
+      const kind = link.dataset.previewKind || "text";
+      if (kind === "text") {
+        loadText(preview, Number(link.dataset.size) || 0, ticket);
+      } else {
+        loadMedia(kind, preview);
+      }
     } else {
-      show(otherEl);
+      showOther(UNSUPPORTED);
     }
   };
 
@@ -650,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_is_offered_for_text_like_files_only() {
+    fn every_previewable_kind_names_its_preview_surface() {
         for name in [
             "readme",
             "Cargo.lock",
@@ -660,12 +763,58 @@ mod tests {
             "main.tf",
             ".gitignore",
         ] {
-            assert!(Kind::of(name, false).previewable(), "{name}");
+            assert_eq!(
+                Kind::of(name, false).preview(),
+                Some(PreviewKind::Text),
+                "{name}"
+            );
         }
-        for name in ["photo.png", "clip.mp4", "bundle.zip", "raw.bin"] {
-            assert!(!Kind::of(name, false).previewable(), "{name}");
+        for (name, expected) in [
+            ("photo.png", PreviewKind::Image),
+            ("photo.PNG", PreviewKind::Image),
+            ("clip.mp4", PreviewKind::Video),
+            ("show.webm", PreviewKind::Video),
+            ("podcast.mp3", PreviewKind::Audio),
+            ("voice.m4a", PreviewKind::Audio),
+        ] {
+            assert_eq!(Kind::of(name, false).preview(), Some(expected), "{name}");
         }
-        assert!(!Kind::of("folder", true).previewable());
+        for name in ["bundle.zip", "raw.bin"] {
+            assert_eq!(Kind::of(name, false).preview(), None, "{name}");
+        }
+        assert_eq!(Kind::of("folder", true).preview(), None);
+    }
+
+    #[test]
+    fn styled_listing_marks_preview_kind_and_ships_media_surfaces() {
+        let html = content(
+            "/",
+            vec![
+                entry("photo.png", false, 10),
+                entry("clip.mp4", false, 20),
+                entry("podcast.mp3", false, 30),
+                entry("bundle.zip", false, 40),
+            ],
+            Ui::Styled,
+        );
+        assert!(
+            html.contains("data-preview=\"/photo.png\" data-preview-kind=\"image\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-preview=\"/clip.mp4\" data-preview-kind=\"video\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-preview=\"/podcast.mp3\" data-preview-kind=\"audio\""),
+            "{html}"
+        );
+        assert!(!html.contains("data-preview=\"/bundle.zip\""), "{html}");
+        assert!(html.contains("data-icon=\"i-video\""), "{html}");
+        assert!(html.contains("data-icon=\"i-audio\""), "{html}");
+        for id in ["preview-image", "preview-video", "preview-audio"] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "{html}");
+        }
     }
 
     #[test]
