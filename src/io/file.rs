@@ -21,15 +21,22 @@ pub fn load(url_path: &str) -> Resource {
         return Resource::NotFound;
     };
 
+    // Windows cannot open a directory as a file: CreateFile needs
+    // FILE_FLAG_BACKUP_SEMANTICS, so `File::open` fails on directories and
+    // every directory URL would look like a missing resource. Classify with
+    // metadata first, then open only real files.
+    let Ok(meta) = std::fs::metadata(&real) else {
+        return Resource::NotFound;
+    };
+    if meta.is_dir() {
+        return Resource::Dir(read_entries(&real));
+    }
     let Ok(file) = std::fs::File::open(&real) else {
         return Resource::NotFound;
     };
     let Ok(meta) = file.metadata() else {
         return Resource::NotFound;
     };
-    if meta.is_dir() {
-        return Resource::Dir(read_entries(&real));
-    }
     Resource::File {
         file,
         len: meta.len(),
