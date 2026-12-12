@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use async_std::{
     io::{timeout, ReadExt, WriteExt},
-    net::{Shutdown, TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream}, 
+    net::{Shutdown, TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream},
     task::{spawn, spawn_blocking}
 };
 use async_std::stream::StreamExt;
@@ -27,20 +27,29 @@ enum RangeOutcome {
 pub struct Server {
     listener: AsyncTcpListener,
     address: String,
-    port: String,
+    port: u16,
+    verbose: bool,
 }
 
 impl Server {
-    pub async fn new(address: String, port: String) -> std::io::Result<Server> {
+    pub async fn new(address: String, port: u16, verbose: bool) -> std::io::Result<Server> {
+        let listener = AsyncTcpListener::bind(format!("{}:{}", address, port)).await?;
         Ok(Server {
-            listener: AsyncTcpListener::bind(format!("{}:{}", address, port)).await.unwrap(),
+            listener,
             address,
             port,
+            verbose,
         })
     }
 
     pub async fn run(self) {
         println!("listening on {}:{}", self.address, self.port);
+        let verbose = self.verbose;
+        if verbose {
+            eprintln!(
+                "[verbose] limits: {MAX_CONNECTIONS} concurrent connections, {MAX_REQUESTS_PER_CONN} requests per connection"
+            );
+        }
         let limiter = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let mut incoming = self.listener.incoming();
         loop {
@@ -48,7 +57,7 @@ impl Server {
             match incoming.next().await {
                 Some(Ok(stream)) => {
                     spawn(async move {
-                        handle_connection(stream).await;
+                        handle_connection(stream, verbose).await;
                         drop(permit);
                     });
                 }
@@ -62,25 +71,43 @@ impl Server {
     }
 }
 
-async fn handle_connection(mut stream: AsyncTcpStream) {
+async fn handle_connection(mut stream: AsyncTcpStream, verbose: bool) {
+    if verbose {
+        match stream.peer_addr() {
+            Ok(peer) => eprintln!("[verbose] connection from {peer}"),
+            Err(_) => eprintln!("[verbose] connection with unknown peer"),
+        }
+    }
+
     let mut pending: Vec<u8> = Vec::new();
     for _ in 0..MAX_REQUESTS_PER_CONN {
         let Some(head) = read_request_head(&mut stream, &mut pending).await else {
             break;
         };
-        if !handle_request(&mut stream, &head).await {
+        if !handle_request(&mut stream, &head, verbose).await {
             break;
         }
     }
     close_gracefully(&mut stream).await;
+
+    if verbose {
+        eprintln!("[verbose] connection closed");
+    }
 }
 
-async fn handle_request(stream: &mut AsyncTcpStream, head: &[u8]) -> bool {
+async fn handle_request(stream: &mut AsyncTcpStream, head: &[u8], verbose: bool) -> bool {
+    let started = Instant::now();
     let Some(Ok(line)) = head.lines().next() else {
+        if verbose {
+            eprintln!("[verbose] malformed request: empty request line");
+        }
         return false;
     };
     let mut parts = line.split_whitespace();
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        if verbose {
+            eprintln!("[verbose] malformed request line {line:?}");
+        }
         return false;
     };
     let version = parts.next().unwrap_or("");
@@ -104,25 +131,68 @@ async fn handle_request(stream: &mut AsyncTcpStream, head: &[u8]) -> bool {
     if method != "GET" && method != "HEAD" {
         let response = Response::plain(StatusCode::METHOD_NOT_ALLOWED, "405 Method Not Allowed")
             .header(header::ALLOW, "GET, HEAD");
+        let status = response.status();
+        let len = response.content_length();
         let opts = WriteOptions {
             keep_alive: false,
             head_only,
         };
-        let _ = response.write_to(stream, opts).await;
+        let written = response.write_to(stream, opts).await;
+        log_request(
+            verbose,
+            started,
+            method,
+            target,
+            status,
+            len,
+            written.is_ok(),
+        );
         return false;
     }
 
     let Some(url) = decode_path(target) else {
+        if verbose {
+            eprintln!("[verbose] malformed request target {target:?}");
+        }
         return false;
     };
 
     let keep_alive = wants_keep_alive && !has_body;
     let response = build_response(&url, head).await;
+    let status = response.status();
+    let len = response.content_length();
     let opts = WriteOptions {
         keep_alive,
         head_only,
     };
-    response.write_to(stream, opts).await.is_ok() && keep_alive
+    let written = response.write_to(stream, opts).await;
+    log_request(
+        verbose,
+        started,
+        method,
+        target,
+        status,
+        len,
+        written.is_ok(),
+    );
+    written.is_ok() && keep_alive
+}
+
+fn log_request(
+    verbose: bool,
+    started: Instant,
+    method: &str,
+    target: &str,
+    status: StatusCode,
+    len: u64,
+    wrote: bool,
+) {
+    if !verbose {
+        return;
+    }
+    let millis = started.elapsed().as_secs_f64() * 1000.0;
+    let note = if wrote { "" } else { " (write failed)" };
+    eprintln!("[verbose] {method} {target} -> {status} ({len} B, {millis:.1} ms){note}");
 }
 
 async fn build_response(url: &str, head: &[u8]) -> Response {

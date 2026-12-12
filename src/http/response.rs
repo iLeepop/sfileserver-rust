@@ -131,6 +131,14 @@ impl Response {
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
             .body(Body::text(message))
     }
+
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub fn content_length(&self) -> u64 {
+        self.body.content_length()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
