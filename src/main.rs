@@ -2,7 +2,7 @@ mod cli;
 mod http;
 mod io;
 
-use crate::http::Server;
+use crate::http::{Server, Ui};
 
 #[async_std::main]
 async fn main() {
@@ -21,6 +21,12 @@ async fn main() {
     };
 
     // Precedence: command line > environment variable > default.
+    let ui = if options.simple {
+        Ui::Simple
+    } else {
+        Ui::Styled
+    };
+    let verbose = options.verbose;
     let directory = options
         .directory
         .or_else(|| env_non_empty("ROOT"))
@@ -48,7 +54,7 @@ async fn main() {
         }
     };
 
-    let server = match Server::new(String::from("0.0.0.0"), port, options.verbose).await {
+    let server = match Server::new(String::from("0.0.0.0"), port, verbose, ui).await {
         Ok(server) => server,
         Err(e) => {
             eprintln!("cannot listen on 0.0.0.0:{port}: {e}");

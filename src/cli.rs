@@ -9,6 +9,7 @@
 //! --directory PATH   --directory=PATH   -d PATH   -dPATH
 //! --port PORT        --port=PORT        -p PORT   -pPORT
 //! --verbose          -v
+//! --simple           -s
 //! --help             -h
 //! ```
 
@@ -26,6 +27,7 @@ pub struct Options {
     pub directory: Option<String>,
     pub port: Option<u16>,
     pub verbose: bool,
+    pub simple: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,6 +48,7 @@ Options:
   -d, --directory <PATH>  Directory to serve [env: ROOT] [default: {directory}]
   -p, --port <PORT>       Port to listen on, 1-65535 [env: PORT] [default: {port}]
   -v, --verbose           Log every request with status, size and duration
+  -s, --simple            Plain minimal listing instead of the styled interface
   -h, --help              Print this help and exit
 
 Precedence: command line option > environment variable > default.
@@ -95,6 +98,10 @@ where
                     reject_inline(inline, "--verbose")?;
                     options.verbose = true;
                 }
+                "simple" => {
+                    reject_inline(inline, "--simple")?;
+                    options.simple = true;
+                }
                 "directory" => {
                     options.directory = Some(flag_value(inline, &mut args, "--directory")?);
                 }
@@ -113,6 +120,7 @@ where
                 match flag {
                     'h' => return Ok(Outcome::Help),
                     'v' => options.verbose = true,
+                    's' => options.simple = true,
                     'd' | 'p' => {
                         // The rest of the cluster is the value (`-d/srv`), or
                         // the value is the next argument (`-d /srv`).
@@ -241,12 +249,15 @@ mod tests {
     }
 
     #[test]
-    fn verbose_and_clustered_short_flags() {
+    fn verbose_and_simple_flags_with_clustering() {
         assert!(run(&["--verbose"]).verbose);
         assert!(run(&["-v"]).verbose);
+        assert!(run(&["--simple"]).simple);
+        assert!(run(&["-s"]).simple);
 
-        let options = run(&["-vd", "/srv", "-p9000"]);
+        let options = run(&["-vsd", "/srv", "-p9000"]);
         assert!(options.verbose);
+        assert!(options.simple);
         assert_eq!(options.directory.as_deref(), Some("/srv"));
         assert_eq!(options.port, Some(9000));
     }
@@ -297,9 +308,11 @@ mod tests {
     }
 
     #[test]
-    fn verbose_does_not_take_a_value() {
-        let err = parse_args(&["--verbose=yes"]).unwrap_err();
-        assert!(err.contains("does not take a value"), "{err}");
+    fn boolean_flags_do_not_take_a_value() {
+        for args in [&["--verbose=yes"][..], &["--simple=yes"][..]] {
+            let err = parse_args(args).unwrap_err();
+            assert!(err.contains("does not take a value"), "{args:?}: {err}");
+        }
     }
 
     #[test]
@@ -320,6 +333,8 @@ mod tests {
             "-p",
             "--verbose",
             "-v",
+            "--simple",
+            "-s",
             "--help",
             "-h",
             "ROOT",

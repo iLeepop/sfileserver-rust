@@ -1,15 +1,18 @@
-use std::io::BufRead;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use async_lock::Semaphore;
+use async_std::stream::StreamExt;
 use async_std::{
     io::{timeout, ReadExt, WriteExt},
     net::{Shutdown, TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream},
-    task::{spawn, spawn_blocking}
+    task::{spawn, spawn_blocking},
 };
-use async_std::stream::StreamExt;
-use async_lock::Semaphore;
+use std::io::BufRead;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use super::response::{header, Body, Response, StatusCode, WriteOptions};
+use super::{
+    dom::Ui,
+    response::{header, Body, Response, StatusCode, WriteOptions},
+};
 use crate::{http, io};
 
 const MAX_HEAD: usize = 8 * 1024;
@@ -29,26 +32,34 @@ pub struct Server {
     address: String,
     port: u16,
     verbose: bool,
+    ui: Ui,
 }
 
 impl Server {
-    pub async fn new(address: String, port: u16, verbose: bool) -> std::io::Result<Server> {
+    pub async fn new(address: String, port: u16, verbose: bool, ui: Ui) -> std::io::Result<Server> {
         let listener = AsyncTcpListener::bind(format!("{}:{}", address, port)).await?;
         Ok(Server {
             listener,
             address,
             port,
             verbose,
+            ui,
         })
     }
 
     pub async fn run(self) {
         println!("listening on {}:{}", self.address, self.port);
         let verbose = self.verbose;
+        let ui = self.ui;
         if verbose {
             eprintln!(
                 "[verbose] limits: {MAX_CONNECTIONS} concurrent connections, {MAX_REQUESTS_PER_CONN} requests per connection"
             );
+            let interface = match ui {
+                Ui::Simple => "simple",
+                Ui::Styled => "styled",
+            };
+            eprintln!("[verbose] interface: {interface}");
         }
         let limiter = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let mut incoming = self.listener.incoming();
@@ -57,7 +68,7 @@ impl Server {
             match incoming.next().await {
                 Some(Ok(stream)) => {
                     spawn(async move {
-                        handle_connection(stream, verbose).await;
+                        handle_connection(stream, verbose, ui).await;
                         drop(permit);
                     });
                 }
@@ -71,7 +82,7 @@ impl Server {
     }
 }
 
-async fn handle_connection(mut stream: AsyncTcpStream, verbose: bool) {
+async fn handle_connection(mut stream: AsyncTcpStream, verbose: bool, ui: Ui) {
     if verbose {
         match stream.peer_addr() {
             Ok(peer) => eprintln!("[verbose] connection from {peer}"),
@@ -84,7 +95,7 @@ async fn handle_connection(mut stream: AsyncTcpStream, verbose: bool) {
         let Some(head) = read_request_head(&mut stream, &mut pending).await else {
             break;
         };
-        if !handle_request(&mut stream, &head, verbose).await {
+        if !handle_request(&mut stream, &head, verbose, ui).await {
             break;
         }
     }
@@ -95,7 +106,7 @@ async fn handle_connection(mut stream: AsyncTcpStream, verbose: bool) {
     }
 }
 
-async fn handle_request(stream: &mut AsyncTcpStream, head: &[u8], verbose: bool) -> bool {
+async fn handle_request(stream: &mut AsyncTcpStream, head: &[u8], verbose: bool, ui: Ui) -> bool {
     let started = Instant::now();
     let Some(Ok(line)) = head.lines().next() else {
         if verbose {
@@ -123,8 +134,8 @@ async fn handle_request(stream: &mut AsyncTcpStream, head: &[u8], verbose: bool)
 
     let has_body = header_value(head, "transfer-encoding").is_some()
         || header_value(head, "content-length")
-        .map(|v| v.trim().parse::<u64>().map(|n| n > 0).unwrap_or(false))
-        .unwrap_or(false);
+            .map(|v| v.trim().parse::<u64>().map(|n| n > 0).unwrap_or(false))
+            .unwrap_or(false);
 
     let head_only = method == "HEAD";
 
@@ -158,7 +169,7 @@ async fn handle_request(stream: &mut AsyncTcpStream, head: &[u8], verbose: bool)
     };
 
     let keep_alive = wants_keep_alive && !has_body;
-    let response = build_response(&url, head).await;
+    let response = build_response(&url, head, ui).await;
     let status = response.status();
     let len = response.content_length();
     let opts = WriteOptions {
@@ -195,7 +206,7 @@ fn log_request(
     eprintln!("[verbose] {method} {target} -> {status} ({len} B, {millis:.1} ms){note}");
 }
 
-async fn build_response(url: &str, head: &[u8]) -> Response {
+async fn build_response(url: &str, head: &[u8], ui: Ui) -> Response {
     let load_url = url.to_string();
     let resource = spawn_blocking(move || io::load(&load_url)).await;
 
@@ -203,7 +214,7 @@ async fn build_response(url: &str, head: &[u8]) -> Response {
         io::Resource::NotFound => Response::plain(StatusCode::NOT_FOUND, "404 Not Found"),
         io::Resource::Dir(entries) => Response::new(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .body(Body::text(http::content(url, entries))),
+            .body(Body::text(http::content(url, entries, ui))),
         io::Resource::File { file, len } => {
             let outcome = header_value(head, "range")
                 .map(|v| parse_range(&v, len))
@@ -211,7 +222,10 @@ async fn build_response(url: &str, head: &[u8]) -> Response {
             match outcome {
                 RangeOutcome::Satisfiable(start, end) => Response::new(StatusCode::PARTIAL_CONTENT)
                     .header(header::CONTENT_TYPE, content_type(url))
-                    .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, len))
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {}-{}/{}", start, end, len),
+                    )
                     .header(header::ACCEPT_RANGES, "bytes")
                     .body(Body::file(file, start, end - start + 1)),
                 RangeOutcome::Unsatisfiable => Response::plain(

@@ -30,6 +30,11 @@ fn free_port() -> u16 {
 }
 
 fn start() -> Server {
+    start_with(&[])
+}
+
+/// 用额外命令行参数启动服务（例如 `-s`）。
+fn start_with(args: &[&str]) -> Server {
     let port = free_port();
     let root = std::env::temp_dir().join(format!("sfs-test-{}-{}", std::process::id(), port));
     std::fs::create_dir_all(root.join("sub")).unwrap();
@@ -42,6 +47,7 @@ fn start() -> Server {
     std::fs::write(root.join("data.bin"), &data).unwrap();
 
     let child = Command::new(env!("CARGO_BIN_EXE_sfileserver"))
+        .args(args)
         .env("ROOT", &root)
         .env("PORT", port.to_string())
         .stdout(Stdio::null())
@@ -80,12 +86,20 @@ fn request_with(
     req.push_str("\r\n");
 
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     stream.write_all(req.as_bytes()).unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).unwrap();
-    let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("响应里没有空行分隔");
-    (String::from_utf8(buf[..pos].to_vec()).unwrap(), buf[pos + 4..].to_vec())
+    let pos = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("响应里没有空行分隔");
+    (
+        String::from_utf8(buf[..pos].to_vec()).unwrap(),
+        buf[pos + 4..].to_vec(),
+    )
 }
 
 #[test]
@@ -93,7 +107,10 @@ fn serves_file_with_headers() {
     let s = start();
     let (head, body) = request(s.port, "GET", "/a.txt");
     assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
-    assert!(head.contains("Content-Type: text/plain; charset=utf-8"), "{head}");
+    assert!(
+        head.contains("Content-Type: text/plain; charset=utf-8"),
+        "{head}"
+    );
     assert!(head.contains("Content-Length: 6"), "{head}");
     assert_eq!(body, b"hello\n");
 }
@@ -120,7 +137,10 @@ fn missing_file_is_404() {
 fn unsupported_method_is_405() {
     let s = start();
     let (head, body) = request(s.port, "POST", "/a.txt");
-    assert!(head.starts_with("HTTP/1.1 405 Method Not Allowed"), "{head}");
+    assert!(
+        head.starts_with("HTTP/1.1 405 Method Not Allowed"),
+        "{head}"
+    );
     assert!(head.contains("Allow: GET, HEAD"), "{head}");
     assert_eq!(body, b"405 Method Not Allowed");
 }
@@ -161,16 +181,79 @@ fn directory_listing_contains_entries_and_parent() {
     let s = start();
     let (head, body) = request(s.port, "GET", "/sub");
     assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
-    assert!(head.contains("Content-Type: text/html; charset=utf-8"), "{head}");
+    assert!(
+        head.contains("Content-Type: text/html; charset=utf-8"),
+        "{head}"
+    );
     let html = String::from_utf8(body).unwrap();
     assert!(html.contains("inner.txt"), "{html}");
     // 非根目录应有上一级入口
-    assert!(html.contains(">../</a>"), "{html}");
+    assert!(html.contains("title=\"上级目录\""), "{html}");
 
     // 根目录不应有上一级
     let (_, root_body) = request(s.port, "GET", "/");
     let root_html = String::from_utf8(root_body).unwrap();
-    assert!(!root_html.contains(">../</a>"), "{root_html}");
+    assert!(!root_html.contains("title=\"上级目录\""), "{root_html}");
+}
+
+#[test]
+fn directory_listing_is_styled_by_default() {
+    let s = start();
+    let (head, body) = request(s.port, "GET", "/");
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert!(
+        head.contains("Content-Type: text/html; charset=utf-8"),
+        "{head}"
+    );
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+    assert!(html.contains("class=\"sidebar\""), "{html}");
+    assert!(html.contains("class=\"crumbs\""), "{html}");
+    assert!(html.contains("id=\"preview-text\""), "{html}");
+}
+
+#[test]
+fn text_files_offer_preview_and_every_file_offers_download() {
+    let s = start();
+    let (_, body) = request(s.port, "GET", "/");
+    let html = String::from_utf8(body).unwrap();
+    // 文本文件：预览 + 下载
+    assert!(html.contains("data-preview=\"/a.txt\""), "{html}");
+    assert!(
+        html.contains("href=\"/a.txt\" download=\"a.txt\""),
+        "{html}"
+    );
+    // 二进制文件：只有下载
+    assert!(
+        html.contains("href=\"/bin.dat\" download=\"bin.dat\""),
+        "{html}"
+    );
+    assert!(!html.contains("data-preview=\"/bin.dat\""), "{html}");
+    // 目录没有下载
+    assert!(!html.contains("download=\"sub\""), "{html}");
+}
+
+#[test]
+fn spaces_in_file_names_are_encoded_in_actions() {
+    let s = start();
+    let (_, body) = request(s.port, "GET", "/");
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("data-preview=\"/has%20space.txt\""), "{html}");
+    assert!(html.contains("download=\"has space.txt\""), "{html}");
+}
+
+#[test]
+fn simple_flag_accepts_long_and_short_forms() {
+    for args in [&["--simple"][..], &["-s"][..]] {
+        let s = start_with(args);
+        let (head, body) = request(s.port, "GET", "/");
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{args:?}: {head}");
+        let html = String::from_utf8(body).unwrap();
+        assert!(!html.contains("<!DOCTYPE html>"), "{args:?}: {html}");
+        assert!(!html.contains("<a class="), "{args:?}: {html}");
+        assert!(html.contains(">a.txt</a>"), "{args:?}: {html}");
+        assert!(html.contains(">/sub/</a>"), "{args:?}: {html}");
+    }
 }
 
 #[test]
@@ -221,9 +304,15 @@ fn range_end_beyond_eof_is_clamped() {
 fn unsatisfiable_range_is_416() {
     let s = start();
     let (head, body) = request_with(s.port, "GET", "/data.bin", &[("Range", "bytes=200-300")]);
-    assert!(head.starts_with("HTTP/1.1 416 Range Not Satisfiable"), "{head}");
+    assert!(
+        head.starts_with("HTTP/1.1 416 Range Not Satisfiable"),
+        "{head}"
+    );
     // RFC 9110: `Content-Range: bytes */<length>`
-    assert!(head.contains("Content-Range: bytes */100"), "缺少合法的 Content-Range: {head}");
+    assert!(
+        head.contains("Content-Range: bytes */100"),
+        "缺少合法的 Content-Range: {head}"
+    );
     assert_eq!(body, b"416 Range Not Satisfiable");
 }
 
@@ -268,8 +357,13 @@ struct Conn {
 impl Conn {
     fn new(port: u16) -> Conn {
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Conn { stream, buf: Vec::new() }
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        Conn {
+            stream,
+            buf: Vec::new(),
+        }
     }
 
     fn send(&mut self, raw: &str) {

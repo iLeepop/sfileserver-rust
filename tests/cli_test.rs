@@ -155,6 +155,7 @@ fn help_long_prints_usage_to_stdout() {
         "--directory",
         "--port",
         "--verbose",
+        "--simple",
         "--help",
     ] {
         assert!(
